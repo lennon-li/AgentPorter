@@ -1,0 +1,151 @@
+#!/bin/sh
+set -eu
+controller=/usr/local/libexec/bcc-shared-cli.py
+if [ "$#" -eq 1 ] && [ "$1" = --status ]; then
+    exec /usr/bin/python3 -I -B "$controller" --status
+fi
+if [ "$#" -ne 0 ]; then
+    printf '%s\n' 'Usage: updateCLI [--status]' >&2
+    exit 2
+fi
+
+# Ensure user's bin directories are in PATH so hermes is discoverable
+case ":${PATH:-}:" in
+    *":$HOME/.local/bin:"*) ;;
+    *) PATH="$PATH:$HOME/.local/bin" ;;
+esac
+
+# Authorize before staging and reuse the timer's isolated update path.
+unit=bcc-shared-cli-update.service
+printf '%s\n' 'Starting the shared CLI update (sudo may ask for your password).' >&2
+sudo -v || exit "$?"
+diagnostic=$(/usr/bin/mktemp)
+
+# Only poll once authorization completes. Wait for the start client with the
+# shell builtin so a signal can interrupt the wait and clean up both children.
+monitor= client=
+cleanup() {
+    if [ -n "$monitor" ]; then
+        kill "$monitor" 2>/dev/null || :
+        wait "$monitor" 2>/dev/null || :
+    fi
+    # A privileged client may no longer accept signals from this user.
+    # Do not wait for it on cancellation or cancel the systemd job itself.
+    if [ -n "$client" ]; then kill "$client" 2>/dev/null || :; fi
+    /usr/bin/rm -f -- "$diagnostic"
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+sudo -n /usr/bin/systemctl start "$unit" <&0 >"$diagnostic" 2>&1 &
+client=$!
+(
+    trap 'if [ -n "${!:-}" ]; then kill "$!" 2>/dev/null || :; fi; exit 0' TERM
+    previous=
+    while :; do
+        sleep 1 &
+        wait "$!"
+        properties=$(/usr/bin/timeout 2 systemctl show -p ActiveState -p StatusText "$unit" 2>/dev/null) || continue
+        if printf '%s\n' "$properties" | /usr/bin/grep -qx 'ActiveState=activating'; then
+            phase=$(printf '%s\n' "$properties" | /usr/bin/sed -n 's/^StatusText=//p')
+            if [ -n "$phase" ] && [ "$phase" != "$previous" ]; then
+                printf '==> %s\n' "$phase" >&2
+                previous=$phase
+            fi
+        fi
+    done
+) &
+monitor=$!
+
+rc=0
+wait "$client" || rc=$?
+client=
+/usr/bin/cat -- "$diagnostic" >&2
+cleanup
+monitor=
+trap - EXIT HUP INT TERM
+
+if [ "$rc" -ne 0 ]; then
+    printf 'Update failed (exit %s). Service log: sudo journalctl -u %s -n 30 --no-pager\n' "$rc" "$unit" >&2
+    exit "$rc"
+fi
+/usr/bin/python3 -I -B "$controller" --status | /usr/bin/python3 -I -B -c '
+import json, sys
+
+receipt = sys.stdin.read()
+try:
+    versions = [(name, row["version"]) for name, row in json.loads(receipt)["providers"].items()]
+except (ValueError, KeyError, TypeError, AttributeError):
+    sys.exit("Update service succeeded, but the selected versions could not be read.")
+print("Update complete. Selected CLI versions:", file=sys.stderr)
+for name, version in versions:
+    print(f"    OK: {name} {version}", file=sys.stderr)
+sys.stdout.write(receipt)
+'
+
+# --- Fury / Hermes self-update (install on first use) ---
+printf '\n==> Updating Fury / Hermes (hermes)...\n' >&2
+if command -v hermes >/dev/null 2>&1; then
+    attempt=1
+    max_attempts=2
+    while [ "$attempt" -le "$max_attempts" ]; do
+        if output=$(hermes update -y 2>&1 || hermes update 2>&1); then
+            [ -n "$output" ] && printf '%s\n' "$output" >&2
+            printf '    OK: Fury / Hermes update command succeeded\n' >&2
+            break
+        fi
+        [ -n "$output" ] && printf '%s\n' "$output" >&2
+        if [ "$attempt" -lt "$max_attempts" ]; then
+            printf '    Hermes update attempt %s failed; retrying once in 3s...\n' "$attempt" >&2
+            sleep 3
+            attempt=$((attempt + 1))
+            continue
+        fi
+        printf '    FAILED: Fury / Hermes update command failed\n' >&2
+        break
+    done
+else
+    installer="${TMPDIR:-/tmp}/hermes-install.sh"
+    if curl -fsSL https://hermes-agent.nousresearch.com/install.sh -o "$installer" 2>/dev/null && sh "$installer" >&2 2>&1; then
+        printf '    OK: Fury / Hermes official installer succeeded\n' >&2
+    else
+        printf '    FAILED: Fury / Hermes official installer failed\n' >&2
+    fi
+fi
+
+# Verify hermes health (just like updateCLI-ubuntu.sh)
+verify_hermes() {
+    launcher=$(command -v hermes 2>/dev/null || true)
+    if [ -z "$launcher" ]; then
+        printf '    FAILED: Fury / Hermes executable absent\n' >&2
+        return 1
+    fi
+
+    # Non-interactive CLI version probe
+    if output=$(hermes --version </dev/null 2>&1); then
+        version_line=$(printf '%s\n' "$output" | awk '/[0-9]+\.[0-9]+/ { print; exit }')
+        if [ -n "$version_line" ]; then
+            printf '    OK: Fury / Hermes executable healthy: %s (%s)\n' "$version_line" "$launcher" >&2
+            return 0
+        fi
+    fi
+
+    # Fallback: inspect managed Python runtime metadata if hermes --version was inconclusive
+    for python_bin in \
+        "$HOME/.hermes/tools/python-"*/bin/python3 \
+        "$HOME/.hermes/hermes-agent/.venv/bin/python" \
+        "$HOME/.hermes/hermes-agent/venv/bin/python"; do
+        [ -x "$python_bin" ] || continue
+        version=$($python_bin -c 'import importlib.metadata as m; print(m.version("hermes-agent"))' 2>/dev/null || true)
+        if [ -n "$version" ]; then
+            printf '    OK: Fury / Hermes executable healthy: hermes-agent %s (%s)\n' "$version" "$launcher" >&2
+            return 0
+        fi
+    done
+
+    printf '    FAILED: Fury / Hermes executable present but broken (version check returned no version)\n' >&2
+    return 1
+}
+verify_hermes >&2 2>&1 || true
